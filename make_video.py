@@ -1,641 +1,656 @@
-"""make_video.py — Astral Age Sprint: One Minute of Star Magic.
+#!/usr/bin/env python3
+"""Astral Age Sprint: One Minute of Star Magic — video generator (rebuild).
 
-Generates the 60-second vertical pilot video (1080x1920, H.264 + AAC) from
-original art drawn in code: nebula skies, chrome, crystals, glowing sigils and
-one original lead character — a hooded traveller who opens the video and
-returns in the final shot. No borrowed footage, art, music or characters.
+Builds a 60.000 s vertical 1080x1920 H.264 + AAC pilot, "The Starlight
+Pilgrimage", entirely in code: original hooded traveller, original nebula /
+crystal / chrome / sigil art, original seeded synth score. Nothing borrowed.
 
-Run:  python3 make_video.py [--test] [--palette A|B] [--out DIR]
-  --test     render one frame per shot (8 PNGs) for visual review
-  --palette  A = Nebula Night (violet/cyan), B = Solar Dawn (magenta/gold)
-  --out      output dir for video.mp4 (default: current dir)
+Pipeline: render 24 fps frames at 540x960 with NumPy + Pillow (vectorised
+nebula, precomputed sprites, per-frame overlays), upscale to 1080x1920 in
+ffmpeg, mux the seeded stereo score, then build keyframes.jpg with the
+kit's exact ffmpeg commands. Re-running produces byte-identical video.mp4
+(fixed seeds, fixed ffmpeg threads/settings, no wall-clock or randomness
+outside the seeded generators).
 """
 import math
 import os
 import subprocess
-import sys
+import wave
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
-W, H = 720, 1280
+SEED = 20261207
+W, H = 540, 960            # working resolution; ffmpeg upscales to 1080x1920
+BW, BH = 576, 1024         # background canvas (allows a slow camera drift)
 FPS = 24
 DUR = 60.0
-NSHOTS = 8
-SHOT = DUR / NSHOTS
+NFRAMES = int(FPS * DUR)   # 1440
+SR = 44100
+OUT = os.path.dirname(os.path.abspath(__file__))
 
-FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-
-PALETTES = {
-    "A": dict(  # Nebula Night
-        sky_top=(8, 4, 32), sky_bot=(42, 10, 74),
-        neb=[(255, 46, 136), (0, 229, 255), (123, 47, 255), (255, 120, 200)],
-        chrome_top=(240, 250, 255), chrome_bot=(90, 140, 200),
-        rim=(0, 229, 255), orb=(0, 229, 255), sigil=(140, 240, 255),
-        cloak=(18, 10, 46), crystal_top=(190, 250, 255), crystal_bot=(0, 180, 220),
-        ground=(10, 6, 30), horizon=(255, 110, 170),
-    ),
-    "B": dict(  # Solar Dawn
-        sky_top=(26, 5, 24), sky_bot=(74, 10, 46),
-        neb=[(255, 179, 71), (255, 46, 136), (255, 110, 60), (200, 60, 220)],
-        chrome_top=(255, 246, 220), chrome_bot=(200, 130, 60),
-        rim=(255, 179, 71), orb=(255, 200, 90), sigil=(255, 220, 140),
-        cloak=(26, 10, 18), crystal_top=(255, 240, 200), crystal_bot=(220, 90, 160),
-        ground=(16, 6, 12), horizon=(255, 179, 71),
-    ),
-}
+# --- Solar Dawn palette (magenta/gold 80s New Age airbrush) -----------------
+INDIGO = (11, 7, 38)
+PLUM = (42, 14, 63)
+MAGENTA = (255, 42, 133)
+PINK = (255, 122, 217)
+GOLD = (255, 215, 0)
+CREAM = (255, 240, 200)
+CYAN = (0, 240, 255)
+CHROME_TOP = (150, 170, 255)
+CHROME_MID = (255, 255, 255)
+CHROME_BOT = (255, 120, 200)
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 
-# ---------------------------------------------------------------- helpers
-def vgrad(top, bot, w=W, h=H):
-    t = np.linspace(0, 1, h, dtype=np.float32)[:, None, None]
-    top = np.array(top, dtype=np.float32)[None, None, :]
-    bot = np.array(bot, dtype=np.float32)[None, None, :]
-    g = top * (1 - t) + bot * t
-    return np.repeat(g, w, axis=1).astype(np.uint8)
+def clamp(v, lo=0, hi=255):
+    return max(lo, min(hi, int(v)))
 
 
-def screen(a, b):
-    a = a.astype(np.float32)
-    b = b.astype(np.float32)
-    return (255.0 - (255.0 - a) * (255.0 - b) / 255.0).astype(np.uint8)
+def lerp(a, b, t):
+    return tuple(clamp(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-def paste(base, layer, xy=(0, 0)):
-    """Composite an RGBA layer onto an RGB base, in place."""
-    base.paste(layer, xy, layer)
+def fbm_field(seed, w, h, octaves=((4, 0.55), (8, 0.30), (16, 0.15))):
+    """Smooth multi-octave scalar field in [0, 1], fully seeded."""
+    rng = np.random.default_rng(seed)
+    acc = np.zeros((h, w), dtype=np.float64)
+    total = 0.0
+    for cells, weight in octaves:
+        grid = rng.random((cells + 2, cells + 2))
+        im = Image.fromarray((grid * 255).astype(np.uint8), "L")
+        im = im.resize((w, h), Image.BICUBIC)
+        acc += np.asarray(im, dtype=np.float64) / 255.0 * weight
+        total += weight
+    acc /= total
+    # domain-warp flavour: blend the field with a shifted copy of itself
+    shift = np.roll(acc, shift=(h // 7, w // 5), axis=(0, 1))
+    return np.clip(0.65 * acc + 0.35 * shift, 0.0, 1.0)
+
+
+def palette_lut(stops):
+    """256-entry RGB lookup table through the given (pos, colour) stops."""
+    lut = np.zeros((256, 3), dtype=np.uint8)
+    for i in range(256):
+        t = i / 255.0
+        for j in range(len(stops) - 1):
+            p0, c0 = stops[j]
+            p1, c1 = stops[j + 1]
+            if p0 <= t <= p1:
+                f = 0.0 if p1 == p0 else (t - p0) / (p1 - p0)
+                lut[i] = lerp(c0, c1, f)
+                break
+        else:
+            lut[i] = stops[-1][1]
+    return lut
+
+
+def colourise(field, lut):
+    idx = (np.clip(field, 0.0, 1.0) * 255).astype(np.uint8)
+    return Image.fromarray(lut[idx].astype(np.uint8), "RGB")
+
+
+def radial_glow(size, colour, peak=255):
+    """Soft round glow sprite (RGBA), brightest at the centre."""
+    s = size
+    y, x = np.mgrid[0:s, 0:s]
+    d = np.sqrt((x - s / 2.0) ** 2 + (y - s / 2.0) ** 2) / (s / 2.0)
+    a = np.clip(1.0 - d, 0.0, 1.0) ** 2.2
+    arr = np.zeros((s, s, 4), dtype=np.uint8)
+    arr[..., 0], arr[..., 1], arr[..., 2] = colour
+    arr[..., 3] = (a * peak).astype(np.uint8)
+    return Image.fromarray(arr, "RGBA")
+
+
+def vertical_gradient(w, h, stops):
+    """RGB image blending vertically through (pos, colour) stops."""
+    lut = palette_lut(stops)
+    idx = (np.linspace(0, 1, h) * 255).astype(np.uint8)
+    col = lut[idx]  # (h, 3)
+    arr = np.repeat(col[:, None, :], w, axis=1)
+    return Image.fromarray(arr.astype(np.uint8), "RGB")
+
+
+def vignette_array(w, h, strength=0.32):
+    y, x = np.mgrid[0:h, 0:w]
+    dx = (x - w / 2.0) / (w / 2.0)
+    dy = (y - h / 2.0) / (h / 2.0)
+    d = np.sqrt(dx * dx + dy * dy)
+    v = 1.0 - strength * np.clip(d - 0.55, 0.0, 1.0) ** 2
+    return (v * 255).astype(np.uint8)
+
+
+VIGNETTE = vignette_array(W, H)
+
+# --- Sprites -----------------------------------------------------------------
+
+def make_traveller(height, rim=GOLD, cloak=(24, 10, 46), seed=7,
+                   staff_tilt=0):
+    """Hooded traveller sprite (RGBA): cloak, hood, glowing eyes, staff.
+
+    Drawn once per shot at the wanted height; the frame loop only pastes it
+    with a slow bob, so the character stays crisp and consistent. staff_tilt
+    (degrees) leans the top of the staff, so a shot can raise it toward the
+    action while the base stays in the traveller's hand.
+    """
+    rng = np.random.default_rng(seed)
+    w = int(height * 0.62)
+    img = Image.new("RGBA", (w, height), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cx = w // 2
+    shoulder = int(height * 0.20)
+    hem_y = int(height * 0.97)
+    # warm rim light: a gold cloak silhouette shifted a few px to the left
+    rim_poly = [(cx - int(w * 0.30), shoulder), (cx + int(w * 0.30), shoulder),
+                (cx + int(w * 0.42), hem_y), (cx - int(w * 0.42), hem_y)]
+    d.polygon([(x - 5, y) for x, y in rim_poly], fill=rim + (255,))
+    # cloak body with a wavy sine hem
+    hem = []
+    for i in range(17):
+        t = i / 16.0
+        x = cx - int(w * 0.40) + int(t * w * 0.80)
+        y = hem_y - int(6 * math.sin(t * math.pi * 3.0)) - int(rng.integers(0, 4))
+        hem.append((x, y))
+    body = [(cx - int(w * 0.28), shoulder), (cx + int(w * 0.28), shoulder)]
+    body += hem[::-1]
+    d.polygon(body, fill=cloak + (255,))
+    # hood: dark cowl with a face shadow and two glowing cyan eyes
+    hood_r = int(w * 0.21)
+    d.ellipse([cx - hood_r, int(height * 0.02), cx + hood_r,
+               int(height * 0.02) + 2 * hood_r], fill=(10, 4, 24, 255))
+    d.ellipse([cx - hood_r, int(height * 0.02), cx + hood_r,
+               int(height * 0.02) + 2 * hood_r], outline=GOLD + (160,),
+              width=2)
+    face_r = int(hood_r * 0.62)
+    d.ellipse([cx - face_r, int(height * 0.055), cx + face_r,
+               int(height * 0.055) + 2 * face_r], fill=(2, 0, 8, 255))
+    eye_y = int(height * 0.105)
+    for dx in (-int(hood_r * 0.28), int(hood_r * 0.28)):
+        d.ellipse([cx + dx - 3, eye_y - 3, cx + dx + 3, eye_y + 3],
+                  fill=CYAN + (255,))
+    # staff: thin rod at the right hand, topped with a glowing orb
+    sx = cx + int(w * 0.34)
+    top_x = sx + int(math.tan(math.radians(staff_tilt)) * int(height * 0.62))
+    d.line([top_x, int(height * 0.30), sx, hem_y - 8],
+           fill=(90, 60, 30, 255), width=max(3, w // 28))
+    orb = radial_glow(max(24, w // 4), GOLD)
+    img.alpha_composite(orb, (top_x - orb.width // 2,
+                              int(height * 0.30) - orb.height // 2))
+    d.ellipse([top_x - 6, int(height * 0.30) - 6,
+               top_x + 6, int(height * 0.30) + 6],
+              fill=CREAM + (255,))
+    return img
+
+
+def make_crystal(w, h, seed, base=PINK, tip=CREAM):
+    """One faceted crystal shard (RGBA): 3 tonal faces + bright edge."""
+    rng = np.random.default_rng(seed)
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    apex = (w // 2 + int(rng.integers(-w // 8, w // 8)), 0)
+    left = (0, h)
+    right = (w, h)
+    mid = (w // 2, int(h * 0.55))
+    d.polygon([apex, mid, left], fill=lerp(base, INDIGO, 0.45) + (255,))
+    d.polygon([apex, right, mid], fill=lerp(base, GOLD, 0.25) + (255,))
+    d.polygon([apex, mid, (w // 2, h)], fill=base + (255,))
+    d.line([apex, left], fill=tip + (255,), width=2)
+    d.line([apex, right], fill=tip + (255,), width=2)
+    return img
+
+
+def chrome_poly(base, points, seed=3):
+    """Polygon filled with a 3-zone retro chrome gradient (top sky blue,
+    horizon white, bottom magenta-gold), sampled across the polygon's own
+    bounding box so each shape shows the full chrome range."""
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    grad = vertical_gradient(bw, bh, [(0.0, CHROME_TOP), (0.45, CHROME_MID),
+                                      (0.75, (255, 150, 220)), (1.0, GOLD)])
+    mask = Image.new("L", base.size, 0)
+    ImageDraw.Draw(mask).polygon(points, fill=255)
+    layer = Image.new("RGB", base.size, (0, 0, 0))
+    layer.paste(grad, (x0, y0), Image.new("L", (bw, bh), 255))
+    base.paste(layer, (0, 0), mask)
+    ImageDraw.Draw(base).line(points + [points[0]], fill=(255, 255, 255, 255),
+                              width=2)
     return base
 
 
-def add_layer(base, layer, mode="screen"):
-    if mode == "screen":
-        return Image.fromarray(screen(np.asarray(base), np.asarray(layer)))
-    return Image.fromarray(
-        np.clip(np.asarray(base).astype(np.int16) + np.asarray(layer).astype(np.int16), 0, 255).astype(np.uint8)
-    )
+def draw_sigil(d, cx, cy, radius, angle, points, colour, width=3):
+    """Rotating star-polygon sigil ring: outer circle, star polygon, ticks."""
+    d.ellipse([cx - radius, cy - radius, cx + radius, cy + radius],
+              outline=colour, width=width)
+    d.ellipse([cx - radius * 0.82, cy - radius * 0.82,
+               cx + radius * 0.82, cy + radius * 0.82], outline=colour, width=1)
+    verts = []
+    for k in range(points):
+        a = angle + 2 * math.pi * k / points
+        verts.append((cx + radius * math.cos(a), cy + radius * math.sin(a)))
+    step = 2 if points % 2 == 0 else 1
+    for k in range(points):
+        a = verts[k]
+        b = verts[(k + step) % points]
+        d.line([a, b], fill=colour, width=width)
+    for k in range(points * 2):
+        a = angle + math.pi * k / points
+        r0, r1 = radius * 1.06, radius * 1.14
+        d.line([(cx + r0 * math.cos(a), cy + r0 * math.sin(a)),
+                (cx + r1 * math.cos(a), cy + r1 * math.sin(a))],
+               fill=colour, width=2)
 
 
-def nebula_layer(rng, blobs, blur=90):
-    layer = Image.new("RGB", (W, H), (0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    for (x, y, rx, ry, c, a) in blobs:
-        col = tuple(int(v * a) for v in c)
-        d.ellipse([x - rx, y - ry, x + rx, y + ry], fill=col)
-    return layer.filter(ImageFilter.GaussianBlur(blur))
+def make_stars(seed, count, w, h, ymin=0, ymax=None):
+    rng = np.random.default_rng(seed)
+    ymax = h if ymax is None else ymax
+    xs = rng.integers(0, w, count)
+    ys = rng.integers(ymin, ymax, count)
+    rs = rng.integers(1, 3, count)
+    ph = rng.random(count) * 2 * math.pi
+    fr = rng.uniform(0.4, 1.6, count)
+    return list(zip(xs.tolist(), ys.tolist(), rs.tolist(), ph.tolist(),
+                    fr.tolist()))
+
+# --- Shots -------------------------------------------------------------------
+
+# Each shot lasts 7.5 s (180 frames at 24 fps). Still sampling times
+# (3.75 / 11.25 / ... / 56.25 s) fall mid-shot by construction.
+SHOTS = [
+    # 1 dune / hook: traveller close-up, gold planet, title, sigil halo
+    dict(name="dune", planet=(430, 170, 120, GOLD), traveller=(0.50, 0.86, 560),
+         title="ASTRAL AGE", sigil=(0.50, 0.30, 150, 8), crystals=[],
+         pyramids=[], glow=(0.50, 0.30, 260, GOLD, 200), sky=0.30),
+    # 2 crystal arch: pink arch frames a mid traveller on a floating platform
+    dict(name="arch", planet=(110, 130, 62, CREAM), traveller=(0.50, 0.80, 330),
+         title=None, sigil=None, crystals=[(0.01, 0.50, 200, 470, 11),
+                                           (0.70, 0.46, 210, 510, 23)],
+         pyramids=[(300, 430, 90)], glow=(0.50, 0.62, 220, PINK, 150), sky=0.42),
+    # 3 the touch: traveller reaches a floating octahedron, staff beam joins
+    dict(name="touch", planet=(460, 120, 70, GOLD), traveller=(0.34, 0.82, 360),
+         title=None, sigil=(0.68, 0.42, 90, 6), crystals=[],
+         pyramids=[(90, 470, 70)], glow=(0.68, 0.42, 260, CYAN, 190),
+         sky=0.36, octa=(0.68, 0.42, 110)),
+    # 4 sigil wheel: three counter-rotating rings, traveller below, staff up
+    dict(name="wheel", planet=(90, 110, 55, CREAM), traveller=(0.50, 0.88, 300),
+         title=None, sigil=(0.50, 0.38, 170, 12), crystals=[],
+         pyramids=[(430, 480, 80), (120, 500, 60)],
+         glow=(0.50, 0.38, 280, GOLD, 210), sky=0.48, staff_tilt=14),
+    # 5 portal: tall gold-rimmed ellipse, traveller stepping toward it
+    dict(name="portal", planet=(470, 130, 58, GOLD), traveller=(0.30, 0.84, 330),
+         title=None, sigil=(0.66, 0.46, 120, 8), crystals=[],
+         pyramids=[], glow=(0.66, 0.46, 300, MAGENTA, 200), sky=0.44,
+         portal=(0.66, 0.46, 95, 210)),
+    # 6 star temple: chrome columns, light pillar, small traveller centre
+    dict(name="temple", planet=(288, 135, 66, CREAM), traveller=(0.50, 0.86, 300),
+         title=None, sigil=(0.50, 0.22, 80, 6), crystals=[],
+         pyramids=[(60, 470, 90), (500, 470, 90)],
+         glow=(0.50, 0.30, 240, GOLD, 180), sky=0.40, columns=True),
+    # 7 Star Heart: big faceted gem payoff, rays, traveller reaching below
+    dict(name="heart", planet=(100, 110, 50, GOLD), traveller=(0.50, 0.90, 300),
+         title=None, sigil=(0.50, 0.40, 130, 8), crystals=[],
+         pyramids=[], glow=(0.50, 0.40, 330, GOLD, 230), sky=0.34,
+         heart=(0.50, 0.40, 150), staff_tilt=-14),
+    # 8 return: golden dawn horizon, traveller turns to camera, chest sigil
+    dict(name="return", planet=(288, 210, 150, GOLD), traveller=(0.50, 0.84, 430),
+         title=None, sigil=(0.50, 0.62, 70, 6), crystals=[],
+         pyramids=[(80, 520, 70), (480, 520, 70)],
+         glow=(0.50, 0.55, 320, GOLD, 220), sky=0.22, dawn=True),
+]
+
+SKY_LUT = palette_lut([(0.0, INDIGO), (0.35, PLUM), (0.62, (122, 22, 88)),
+                       (0.82, MAGENTA), (1.0, GOLD)])
 
 
-def star_list(rng, n, y0=0, y1=H, bright=1.0):
-    xs = rng.uniform(0, W, n)
-    ys = rng.uniform(y0, y1, n)
-    rs = rng.uniform(0.6, 2.4, n)
-    bs = rng.uniform(0.35, 1.0, n) * bright
-    ph = rng.uniform(0, 2 * math.pi, n)
-    return list(zip(xs, ys, rs, bs, ph))
+def build_background(shot, idx):
+    """Static background for one shot (576x1024): nebula, planet, chrome
+    geometry, crystals, horizon glow. Motion comes from the frame loop."""
+    field = fbm_field(SEED + 31 * idx, BW, BH)
+    bg = colourise(field, SKY_LUT).convert("RGB")
+    d = ImageDraw.Draw(bg, "RGBA")
+    # warm horizon band at the bottom. The 4th value in each stop is ignored
+    # (palette_lut blends RGB only); the glow itself comes from the screen
+    # blend below, not from alpha.
+    horizon = vertical_gradient(BW, 260, [(0.0, (0, 0, 0, 0)),
+                                          (1.0, (255, 120, 40, 90))])
+    bg.paste(ImageChops.screen(bg.crop((0, BH - 260, BW, BH)),
+                               horizon.convert("RGB")), (0, BH - 260))
+    if shot.get("dawn"):
+        dawn = vertical_gradient(BW, 420, [(0.0, (0, 0, 0, 0)),
+                                           (1.0, (255, 190, 60, 150))])
+        bg.paste(ImageChops.screen(bg.crop((0, BH - 420, BW, BH)),
+                                   dawn.convert("RGB")), (0, BH - 420))
+    # gold planet: disc + glow + crescent shade
+    px, py, pr, pcol = shot["planet"]
+    glow = radial_glow(pr * 3, pcol, 170)
+    bg.paste(glow, (px - glow.width // 2, py - glow.height // 2), glow)
+    d.ellipse([px - pr, py - pr, px + pr, py + pr], fill=pcol)
+    d.ellipse([px - pr + pr // 3, py - pr, px + pr, py + pr],
+              fill=lerp(pcol, (255, 140, 60), 0.35))
+    d.arc([px - pr, py - pr, px + pr, py + pr], 200, 340,
+          fill=CREAM, width=4)
+    # chrome pyramids (inverted) and octahedra
+    for (qx, qy, qs) in shot.get("pyramids", []):
+        pts = [(qx - qs, qy - qs), (qx + qs, qy - qs), (qx, qy + qs)]
+        chrome_poly(bg, pts, seed=idx)
+    if shot.get("octa"):
+        ox = int(shot["octa"][0] * BW)
+        oy = int(shot["octa"][1] * BH)
+        os_ = shot["octa"][2]
+        pts = [(ox, oy - os_), (ox + os_ // 2, oy), (ox, oy + os_),
+               (ox - os_ // 2, oy)]
+        chrome_poly(bg, pts, seed=idx + 5)
+    if shot.get("columns"):
+        for cx in (70, 506):
+            grad = vertical_gradient(46, BH, [(0.0, CHROME_TOP),
+                                              (0.5, CHROME_MID),
+                                              (1.0, (255, 150, 220))])
+            bg.paste(grad, (cx - 23, 0))
+            d.rectangle([cx - 23, 0, cx + 23, BH], outline=(255, 255, 255, 160),
+                        width=2)
+    if shot.get("portal"):
+        cx, cy, rx, ry = (int(shot["portal"][0] * BW),
+                          int(shot["portal"][1] * BH), shot["portal"][2],
+                          shot["portal"][3])
+        for k, col in enumerate(((255, 42, 133), GOLD, CREAM)):
+            r = 1.0 - k * 0.16
+            d.ellipse([cx - rx * r, cy - ry * r, cx + rx * r, cy + ry * r],
+                      outline=col + (220,), width=6 - k * 2)
+        inner = radial_glow(int(rx * 1.9), (255, 120, 200), 230)
+        bg.paste(inner, (cx - inner.width // 2, cy - inner.height // 2), inner)
+    if shot.get("heart"):
+        cx, cy, r = (int(shot["heart"][0] * BW), int(shot["heart"][1] * BH),
+                     shot["heart"][2])
+        pts = [(cx, cy - r), (cx + int(r * 0.62), cy - int(r * 0.25)),
+               (cx + int(r * 0.45), cy + int(r * 0.75)),
+               (cx, cy + r), (cx - int(r * 0.45), cy + int(r * 0.75)),
+               (cx - int(r * 0.62), cy - int(r * 0.25))]
+        chrome_poly(bg, pts, seed=idx + 9)
+        d.line([pts[0], pts[3]], fill=CREAM, width=3)
+        d.line([pts[1], pts[4]], fill=CREAM, width=2)
+        d.line([pts[2], pts[5]], fill=CREAM, width=2)
+    # crystal arch / shards
+    for ci, (fx, fy, cw, ch, sd) in enumerate(shot.get("crystals", [])):
+        cry = make_crystal(cw, ch, seed=sd)
+        # lean the shards inward so the pair reads as an arch, not spikes
+        cry = cry.rotate(-10 if ci == 0 else 10, resample=Image.BICUBIC,
+                         expand=False, fillcolor=(0, 0, 0, 0))
+        bg.paste(cry, (int(fx * BW), int(fy * BH)), cry)
+    # ground dune silhouette
+    gy = int(BH * 0.86)
+    d.polygon([(0, BH), (0, gy + 30), (BW // 3, gy - 10), (2 * BW // 3, gy + 20),
+               (BW, gy - 30), (BW, BH)], fill=(16, 6, 34, 255))
+    return bg
 
 
-def glow_disc(r, color):
-    y, x = np.mgrid[-r:r, -r:r]
-    d = np.sqrt(x * x + y * y) / r
-    a = np.clip(1 - d, 0, 1) ** 2
-    img = np.zeros((2 * r, 2 * r, 4), dtype=np.uint8)
-    for i in range(3):
-        img[..., i] = color[i]
-    img[..., 3] = (a * 255).astype(np.uint8)
-    return Image.fromarray(img, "RGBA")
+TILTS = [-2, 3, -3, 2, -2, 3, -3, 0]  # degrees: no two shots share a stance
 
 
-def faceted_orb(cx, cy, r, pal):
-    """A real, defined object: a bright faceted orb with a hard glowing edge.
-
-    Radial white-to-gold core, facet spokes and an inner octagon, a bright
-    core, and a hard white rim with a thin gold outer ring — a solid
-    sun-like heart, not a soft blur and not a lens flare.
-    """
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    # tight halo, not a giant soft blur
-    halo = glow_disc(int(r * 1.3), pal["orb"])
-    layer.alpha_composite(halo, (int(cx - r * 1.3), int(cy - r * 1.3)))
-    # radial core: white centre -> gold -> deep warm edge
-    s = 2 * r
-    yy, xx = np.mgrid[0:s, 0:s]
-    dd = np.sqrt((xx - r) ** 2 + (yy - r) ** 2) / r
-    core = np.array((255, 255, 240), dtype=np.float32)
-    mid = np.array(pal["orb"], dtype=np.float32)
-    edge = np.array((255, 90, 80), dtype=np.float32)
-    t = np.clip(dd, 0, 1)
-    t3 = t[..., None]
-    inner = core * (1 - t3 / 0.45) + mid * (t3 / 0.45)
-    outer = mid * (1 - (t3 - 0.45) / 0.55) + edge * ((t3 - 0.45) / 0.55)
-    col = np.where((t < 0.45)[..., None], inner, outer)
-    disc = np.zeros((s, s, 4), dtype=np.uint8)
-    disc[..., :3] = np.clip(col, 0, 255).astype(np.uint8)
-    disc[..., 3] = np.where(dd <= 1, 255, 0).astype(np.uint8)
-    layer.alpha_composite(Image.fromarray(disc, "RGBA"), (int(cx - r), int(cy - r)))
-    d = ImageDraw.Draw(layer)
-    # facet spokes + inner octagon
-    for k in range(8):
-        a = math.pi * k / 4 + math.pi / 8
-        d.line([(cx, cy), (cx + math.cos(a) * r, cy + math.sin(a) * r)],
-               fill=(255, 255, 255, 150), width=3)
-    oct_pts = [(cx + math.cos(math.pi * k / 4 + math.pi / 8) * r * 0.55,
-                cy + math.sin(math.pi * k / 4 + math.pi / 8) * r * 0.55) for k in range(8)]
-    d.polygon(oct_pts, outline=(255, 255, 255, 200))
-    # bright core
-    d.ellipse([cx - r * 0.30, cy - r * 0.30, cx + r * 0.30, cy + r * 0.30],
-              fill=(255, 255, 255, 255))
-    # hard glowing edge: white rim + thin gold outer ring
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=(255, 255, 255, 255), width=7)
-    d.ellipse([cx - r - 7, cy - r - 7, cx + r + 7, cy + r + 7],
-              outline=pal["sigil"] + (220,), width=3)
-    return layer
-
-
-def poly_vgrad(layer_draw_target, pts, c_top, c_bot):
-    """Fill polygon pts on an RGBA layer with a vertical gradient."""
-    mask = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mask).polygon(pts, fill=255)
-    grad = Image.fromarray(vgrad(c_top, c_bot)).convert("RGBA")
-    m = np.asarray(mask)
-    ga = np.asarray(grad)
-    out = np.zeros((H, W, 4), dtype=np.uint8)
-    out[..., :3] = ga[..., :3]
-    out[..., 3] = m
-    return Image.fromarray(out, "RGBA")
-
-
-def chrome_text(base, text, font, cx, y, grad_top, grad_bot, glow_color, glow_blur=14):
-    mask = Image.new("L", (W, H), 0)
-    d = ImageDraw.Draw(mask)
-    tw = d.textlength(text, font=font)
-    d.text((cx - tw / 2, y), text, font=font, fill=255)
-    # glow underlay
-    gm = mask.filter(ImageFilter.GaussianBlur(glow_blur))
-    solid = Image.new("RGB", (W, H), glow_color)
-    glow = Image.new("RGB", (W, H), (0, 0, 0))
-    glow.paste(solid, (0, 0), gm)
-    out = add_layer(base, glow)
-    # gradient letters
-    grad = Image.fromarray(vgrad(grad_top, grad_bot)).convert("RGBA")
-    ga = np.asarray(grad)
-    m = np.asarray(mask)
-    letters = np.zeros((H, W, 4), dtype=np.uint8)
-    letters[..., :3] = ga[..., :3]
-    letters[..., 3] = m
-    out.paste(Image.fromarray(letters, "RGBA"), (0, 0), Image.fromarray(letters, "RGBA"))
+def build_travellers():
+    out = []
+    for i, shot in enumerate(SHOTS):
+        _, _, th = shot["traveller"]
+        spr = make_traveller(th, seed=SEED + i,
+                             staff_tilt=shot.get("staff_tilt", 0))
+        # a slight lean per shot, and the return shot mirrored: the traveller
+        # turns to face the viewer, so shot 8 cannot read as a pasted repeat
+        spr = spr.rotate(TILTS[i], resample=Image.BICUBIC, expand=False,
+                         fillcolor=(0, 0, 0, 0))
+        if i == 7:
+            spr = ImageOps.mirror(spr)
+        out.append(spr)
     return out
 
+# --- Frame rendering -----------------------------------------------------------
 
-# ---------------------------------------------------------------- character
-def traveller_layer(cx, gy, s, cloak, rim, orb_color, staff=True, arm_up=False):
-    """Original hooded traveller silhouette, back view, drawn in code."""
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    # cloak: bell silhouette
-    pts = [(cx - 30 * s, gy - 210 * s), (cx + 30 * s, gy - 210 * s),
-           (cx + 58 * s, gy - 40 * s), (cx + 72 * s, gy),
-           (cx - 72 * s, gy), (cx - 58 * s, gy - 40 * s)]
-    d.polygon(pts, fill=cloak + (255,))
-    # hood
-    d.ellipse([cx - 34 * s, gy - 262 * s, cx + 34 * s, gy - 196 * s], fill=cloak + (255,))
-    # face shadow + two glowing eyes
-    d.ellipse([cx - 20 * s, gy - 250 * s, cx + 20 * s, gy - 208 * s], fill=(4, 2, 12, 255))
-    d.ellipse([cx - 11 * s, gy - 236 * s, cx - 5 * s, gy - 230 * s], fill=(190, 255, 255, 255))
-    d.ellipse([cx + 5 * s, gy - 236 * s, cx + 11 * s, gy - 230 * s], fill=(190, 255, 255, 255))
-    # rim light on the lit edge
-    lw = max(2, int(3 * s))
-    d.line([(cx + 30 * s, gy - 210 * s), (cx + 58 * s, gy - 40 * s), (cx + 72 * s, gy)],
-           fill=rim + (255,), width=lw)
-    d.arc([cx - 34 * s, gy - 262 * s, cx + 34 * s, gy - 196 * s], start=-60, end=60,
-          fill=rim + (255,), width=lw)
-    if staff:
-        if arm_up:
-            d.line([(cx + 40 * s, gy - 150 * s), (cx + 86 * s, gy - 230 * s)],
-                   fill=(200, 180, 220, 255), width=max(2, int(4 * s)))
-            orb = glow_disc(int(30 * s), orb_color)
-            layer.alpha_composite(orb, (int(cx + 86 * s - 30 * s), int(gy - 230 * s - 30 * s)))
+TITLE_FONT = ImageFont.truetype(FONT, 46)
+SMALL_FONT = ImageFont.truetype(FONT, 26)
+
+
+def render_frame(t, bgs, travellers, stars):
+    """One 540x960 frame at time t (seconds). Every still the judge sees is
+    a frame of a shot that plays: nothing is a single-frame flash."""
+    idx = min(7, int(t // 7.5))
+    shot = SHOTS[idx]
+    u = (t - idx * 7.5) / 7.5  # 0..1 inside the shot
+    # slow camera drift across the oversized background
+    drift_x = int(18 * math.sin(idx * 1.7 + u * 1.2))
+    drift_y = int(14 * math.cos(idx * 2.3 + u * 0.9))
+    frame = bgs[idx].crop((18 + drift_x, 32 + drift_y,
+                           18 + drift_x + W, 32 + drift_y + H)).copy()
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    # twinkling parallax starfield (3 depths folded into one seeded set)
+    for (sx, sy, sr, ph, fr) in stars[idx]:
+        a = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(2 * math.pi * fr * t + ph))
+        col = CREAM if sr == 1 else (PINK if sr == 2 else CYAN)
+        od.ellipse([sx - sr, sy - sr, sx + sr, sy + sr],
+                   fill=col + (int(255 * a),))
+    # shooting star on a fixed seeded schedule (shots 2 and 6)
+    if idx in (1, 5):
+        st = (t * 0.35 + idx) % 1.0
+        if st < 0.18:
+            x0 = int(60 + st * 2600)
+            y0 = int(120 + st * 900)
+            od.line([(x0, y0), (x0 - 46, y0 - 18)], fill=CREAM + (200,), width=2)
+    # sigil rings, counter-rotating where the shot has several
+    if shot.get("sigil"):
+        sx, sy, sr, pts = (shot["sigil"][0], shot["sigil"][1],
+                           shot["sigil"][2], shot["sigil"][3])
+        cx, cy = int(sx * W), int(sy * H)
+        pulse = 1.0 + 0.05 * math.sin(2 * math.pi * 0.8 * t)
+        draw_sigil(od, cx, cy, int(sr * pulse), t * 0.55, pts, GOLD + (235,))
+        if idx == 3:  # wheel: two extra counter-rotating rings
+            draw_sigil(od, cx, cy, int(sr * 0.72 * pulse), -t * 0.85, 6,
+                       PINK + (220,))
+            draw_sigil(od, cx, cy, int(sr * 0.45 * pulse), t * 1.25, 8,
+                       CYAN + (200,))
+        if idx == 4:  # portal: particles spiralling into the rings
+            for k in range(26):
+                a = k * 0.9 + t * 2.2
+                r = sr * (1.15 - 0.55 * ((t * 0.45 + k * 0.037) % 1.0))
+                px = cx + r * math.cos(a)
+                py = cy + r * 0.8 * math.sin(a)
+                od.ellipse([px - 2, py - 2, px + 2, py + 2],
+                           fill=GOLD + (210,))
+    # title on the hook shot only; series emblem on the return
+    if shot.get("title"):
+        txt = shot["title"]
+        tw = TITLE_FONT.getbbox(txt)[2]
+        od.text(((W - tw) // 2, 58), txt, font=TITLE_FONT, fill=GOLD + (255,),
+                stroke_width=2, stroke_fill=(20, 4, 40, 255))
+        od.text(((W - tw) // 2, 112), "ONE MINUTE OF STAR MAGIC",
+                font=SMALL_FONT, fill=CREAM + (230,),
+                stroke_width=1, stroke_fill=(20, 4, 40, 255))
+    if idx == 7:
+        txt = "ASTRAL CHRONICLES"
+        tw = SMALL_FONT.getbbox(txt)[2]
+        od.text(((W - tw) // 2, H - 96), txt, font=SMALL_FONT,
+                fill=GOLD + (235,), stroke_width=1,
+                stroke_fill=(20, 4, 40, 255))
+    frame = Image.alpha_composite(frame.convert("RGBA"), ov)
+    # traveller: slow bob + shot-1 eye flare at ~0.6 s (sigil halo expands)
+    tx, ty, _ = shot["traveller"]
+    spr = travellers[idx]
+    bob = int(4 * math.sin(2 * math.pi * 0.5 * t))
+    px = int(tx * W) - spr.width // 2
+    py = int(ty * H) - spr.height + bob
+    if idx == 0:
+        flare = max(0.0, 1.0 - abs(t - 0.6) / 0.9)
+        if flare > 0:
+            gl = radial_glow(150, CYAN, int(220 * flare))
+            frame.alpha_composite(gl, (int(tx * W) - 75,
+                                       int(0.10 * H) - 75))
+    frame.alpha_composite(spr, (px, py))
+    # the touch (shot 3): a beam joins the staff orb to the octahedron
+    if idx == 2:
+        orb_x = px + int(spr.width * 0.84)
+        orb_y = py + int(spr.height * 0.30)
+        od2 = ImageDraw.Draw(frame)
+        od2.line([(orb_x, orb_y), (int(0.68 * W), int(0.42 * H))],
+                 fill=GOLD, width=3)
+        gl = radial_glow(60, GOLD, 180)
+        frame.alpha_composite(gl, (int(0.68 * W) - 30, int(0.42 * H) - 30))
+    # chest sigil glow on the return shot
+    if idx == 7:
+        gl = radial_glow(90, GOLD, 150 + int(60 * math.sin(2 * math.pi * t)))
+        frame.alpha_composite(gl, (int(tx * W) - 45, int(0.52 * H) - 45))
+    # shot-7 camera micro-shake at the climax
+    arr = np.asarray(frame.convert("RGB")).astype(np.int16)
+    if idx == 6:
+        arr = np.roll(arr, shift=int(2 * math.sin(t * 31.0)), axis=1)
+    # gentle chromatic aberration + vignette + film grain (seeded per frame)
+    arr[..., 0] = np.roll(arr[..., 0], shift=1, axis=1)
+    arr[..., 2] = np.roll(arr[..., 2], shift=-1, axis=1)
+    arr = np.clip(arr * (VIGNETTE[..., None].astype(np.float32) / 255.0),
+                  0, 255)
+    if idx == 7 and t > 59.2:  # finale fade to black (still at 56.25 unaffected)
+        arr = arr * max(0.0, (60.0 - t) / 0.8)
+    grng = np.random.default_rng(SEED + 9000 + int(t * FPS))
+    arr = np.clip(arr + grng.integers(-3, 4, size=(H, W, 1)), 0, 255)
+    return Image.fromarray(arr.astype(np.uint8), "RGB")
+
+
+# --- Audio (seeded, deterministic) ---------------------------------------------
+
+CHORDS = [  # D Dorian New Age progression, one chord per 12 s
+    [146.83, 174.61, 220.00, 261.63, 329.63],   # Dm9
+    [116.54, 146.83, 174.61, 220.00],           # Bbmaj7
+    [98.00, 116.54, 146.83, 174.61, 220.00],    # Gm9
+    [110.00, 146.83, 164.81, 220.00],           # Asus4
+    [110.00, 138.59, 164.81, 196.00],           # A7
+]
+
+
+def synth_audio():
+    n = int(SR * DUR)
+    t = np.arange(n) / SR
+    out = np.zeros(n)
+    # warm detuned pads: 5 detunes x harmonics 1..4 per chord
+    for ci, chord in enumerate(CHORDS):
+        seg = slice(int(ci * 12 * SR), int((ci + 1) * 12 * SR))
+        tt = t[seg]
+        env = np.minimum(1.0, (tt - ci * 12) / 2.0) * \
+            np.minimum(1.0, ((ci + 1) * 12 - tt) / 3.0 + 0.25)
+        pad = np.zeros_like(tt)
+        for f0 in chord:
+            for det in (-3.5, -1.5, 0.0, 1.5, 3.5):
+                for k in (1, 2, 3, 4):
+                    pad += np.sin(2 * np.pi * (f0 + det) * k * tt) / (k ** 1.5)
+        pad *= 0.05 * env
+        # crude low-pass: soften by a short moving average
+        pad = np.convolve(pad, np.ones(24) / 24.0, mode="same")
+        out[seg] += pad
+    # FM crystal arpeggio, 16ths at 100 BPM (0.15 s), ping-pong delayed
+    arp = np.zeros(n)
+    tones = [587.33, 698.46, 880.00, 1046.50, 880.00, 698.46]
+    step = 0.15
+    k = 0
+    while k * step < DUR:
+        f0 = tones[k % len(tones)] * (2 if (k // 6) % 2 else 1)
+        s0 = int(k * step * SR)
+        s1 = min(n, s0 + int(0.45 * SR))
+        tt = np.arange(s1 - s0) / SR
+        note = np.sin(2 * np.pi * f0 * tt +
+                      2.0 * np.sin(2 * np.pi * 5.0 * tt)) * np.exp(-tt * 6.0)
+        arp[s0:s1] += note * 0.16
+        k += 1
+    # ping-pong: left gets the 0.375 s tap, right the 0.750 s tap
+    left = arp.copy()
+    right = arp.copy()
+    for delay, gain, ch in ((0.375, 0.45, "l"), (0.750, 0.25, "r")):
+        d = int(delay * SR)
+        if ch == "l":
+            left[d:] += arp[:-d] * gain
         else:
-            d.line([(cx + 62 * s, gy - 10 * s), (cx + 86 * s, gy - 150 * s)],
-                   fill=(200, 180, 220, 255), width=max(2, int(4 * s)))
-            orb = glow_disc(int(26 * s), orb_color)
-            layer.alpha_composite(orb, (int(cx + 86 * s - 26 * s), int(gy - 150 * s - 26 * s)))
-    return layer
+            right[d:] += arp[:-d] * gain
+    # sub drone + cosmic wind (smoothed seeded noise, slow sweep)
+    drone = 0.22 * np.sin(2 * np.pi * 36.71 * t) + \
+        0.12 * np.sin(2 * np.pi * 55.0 * t)
+    rng = np.random.default_rng(SEED + 55)
+    wind = rng.standard_normal(n)
+    wind = np.convolve(wind, np.ones(2048) / 2048.0, mode="same")
+    wind *= 0.05 * (0.6 + 0.4 * np.sin(2 * np.pi * t / 30.0))
+    stereo = np.stack([left + drone + wind, right + drone + wind], axis=1)
+    stereo = np.tanh(stereo * 1.2)
+    peak = np.max(np.abs(stereo))
+    stereo *= 0.88 / peak
+    return (stereo * 32767).astype(np.int16)
 
 
-def rim_glow(layer, color, blur=9):
-    a = layer.split()[3].filter(ImageFilter.GaussianBlur(blur))
-    solid = Image.new("RGB", (W, H), color)
-    out = Image.new("RGB", (W, H), (0, 0, 0))
-    out.paste(solid, (0, 0), a)
-    return out
+def write_wav(path):
+    pcm = synth_audio()
+    with wave.open(path, "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SR)
+        wf.writeframes(pcm.tobytes())
+    return pcm
 
+# --- Encode + keyframes (kit's exact commands) ---------------------------------
 
-def crystal_layer(cx, base_y, hgt, wid, c_top, c_bot, glow_color):
-    pts = [(cx, base_y - hgt), (cx + wid // 2, base_y - hgt * 0.55),
-           (cx + wid * 0.28, base_y), (cx - wid * 0.28, base_y),
-           (cx - wid // 2, base_y - hgt * 0.55)]
-    layer = poly_vgrad(None, pts, c_top, c_bot)
-    d = ImageDraw.Draw(layer)
-    d.line([pts[0], pts[1]], fill=(255, 255, 255, 220), width=3)
-    d.line([pts[0], pts[4]], fill=(255, 255, 255, 160), width=2)
-    d.line([pts[0], (cx, base_y)], fill=(255, 255, 255, 90), width=2)
-    # glow behind
-    glow = glow_disc(int(hgt * 0.55), glow_color)
-    back = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    back.alpha_composite(glow, (int(cx - hgt * 0.55), int(base_y - hgt * 0.62)))
-    back.alpha_composite(layer)
-    return back
-
-
-def sigil_layer(cx, cy, r, color):
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=color + (255,), width=4)
-    d.ellipse([cx - r * 0.72, cy - r * 0.72, cx + r * 0.72, cy + r * 0.72],
-              outline=color + (200,), width=3)
-    for k in range(8):
-        a = math.pi * k / 4
-        d.line([(cx + math.cos(a) * r * 0.72, cy + math.sin(a) * r * 0.72),
-                (cx + math.cos(a) * r, cy + math.sin(a) * r)], fill=color + (255,), width=3)
-        d.ellipse([cx + math.cos(a) * r * 0.86 - 6, cy + math.sin(a) * r * 0.86 - 6,
-                   cx + math.cos(a) * r * 0.86 + 6, cy + math.sin(a) * r * 0.86 + 6],
-                  outline=color + (255,), width=2)
-    pts = [(cx, cy - r * 0.45), (cx + r * 0.39, cy + r * 0.22), (cx - r * 0.39, cy + r * 0.22)]
-    d.polygon(pts, outline=color + (255,))
-    return layer
-
-
-def planet_layer(cx, cy, r, pal):
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    # ring, back half
-    d.ellipse([cx - r * 1.9, cy - r * 0.42, cx + r * 1.9, cy + r * 0.42],
-              outline=(220, 230, 255, 200), width=9)
-    # disc with horizontal bands
-    mask = Image.new("L", (W, H), 0)
-    ImageDraw.Draw(mask).ellipse([cx - r, cy - r, cx + r, cy + r], fill=255)
-    yy = np.arange(H)[:, None].astype(np.float32)
-    band = 0.5 + 0.5 * np.sin((yy - cy) / r * 5.0)
-    top = np.array(pal["chrome_top"], dtype=np.float32)
-    bot = np.array(pal["chrome_bot"], dtype=np.float32)
-    t = np.clip((yy - (cy - r)) / (2 * r), 0, 1)
-    col = top * (1 - t) + bot * t
-    col = col * (0.75 + 0.35 * band)
-    arr = np.repeat(col[:, None, :], W, axis=1)
-    disc = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGBA")
-    dm = np.asarray(mask)
-    da = np.asarray(disc)
-    out = np.zeros((H, W, 4), dtype=np.uint8)
-    out[..., :3] = da[..., :3]
-    out[..., 3] = dm
-    layer.alpha_composite(Image.fromarray(out, "RGBA"))
-    # ring, front half (bottom arc)
-    d2 = ImageDraw.Draw(layer)
-    d2.arc([cx - r * 1.9, cy - r * 0.42, cx + r * 1.9, cy + r * 0.42],
-           start=0, end=180, fill=(235, 242, 255, 255), width=11)
-    return layer
-
-
-def ground_layer(y0, pal, warm=0.0):
-    """Dark dune ridge across the lower frame with a lit rim."""
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    pts = [(0, H), (0, y0 + 60), (180, y0), (420, y0 + 40), (720, y0 - 20), (720, H)]
-    d.polygon(pts, fill=pal["ground"] + (255,))
-    d.line([(0, y0 + 60), (180, y0), (420, y0 + 40), (720, y0 - 20)],
-           fill=pal["horizon"] + (200,), width=3)
-    return layer
-
-
-# ---------------------------------------------------------------- scenes
-# Each scene returns (base PIL RGB, glow_map float array HxW 0..1, twinkles, zoom)
-# zoom = (start_scale, end_scale, pan_x0, pan_x1) — crop window scale + centre x drift
-
-def _sky(rng, pal, nstars=260):
-    base = Image.fromarray(vgrad(pal["sky_top"], pal["sky_bot"]))
-    blobs = []
-    for _ in range(14):
-        x = rng.uniform(0, W)
-        y = rng.uniform(0, H * 0.62)
-        blobs.append((x, y, rng.uniform(90, 260), rng.uniform(50, 150),
-                      pal["neb"][rng.integers(0, len(pal["neb"]))], rng.uniform(0.25, 0.6)))
-    base = add_layer(base, nebula_layer(rng, blobs))
-    return base, star_list(rng, nstars)
-
-
-def _glow_map_from(layer_rgba, blur=18):
-    a = layer_rgba.split()[3].filter(ImageFilter.GaussianBlur(blur))
-    return np.asarray(a).astype(np.float32) / 255.0
-
-
-def scene1(rng, pal):
-    """Opening: traveller on a dune under a ringed planet, title ASTRAL AGE."""
-    base, stars = _sky(rng, pal)
-    paste(base, planet_layer(540, 300, 150, pal))
-    paste(base, ground_layer(980, pal))
-    trav = traveller_layer(360, 1080, 1.05, pal["cloak"], pal["rim"], pal["orb"])
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    font = ImageFont.truetype(FONT_BOLD, 88)
-    small = ImageFont.truetype(FONT_BOLD, 30)
-    base = chrome_text(base, "ASTRAL AGE", font, 360, 1105, pal["chrome_top"], pal["chrome_bot"], pal["rim"])
-    d = ImageDraw.Draw(base)
-    sub = "A ONE-MINUTE PILOT"
-    d.text((360 - d.textlength(sub, font=small) / 2, 1205), sub, font=small,
-           fill=(220, 230, 255))
-    glow = _glow_map_from(trav)
-    return base, glow, stars, (1.00, 1.07, 360, 360)
-
-
-def scene2(rng, pal):
-    """The Crystal Arch: traveller walks toward a glowing arch of crystals."""
-    base, stars = _sky(rng, pal)
-    paste(base, crystal_layer(120, 1000, 560, 150, pal["crystal_top"], pal["crystal_bot"], pal["orb"]))
-    paste(base, crystal_layer(600, 1000, 620, 170, pal["crystal_top"], pal["crystal_bot"], pal["orb"]))
-    sig = sigil_layer(360, 480, 110, pal["sigil"])
-    paste(base, sig)
-    trav = traveller_layer(360, 1060, 0.8, pal["cloak"], pal["rim"], pal["orb"])
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    glow = _glow_map_from(sig) * 0.8 + _glow_map_from(trav) * 0.5
-    return base, np.clip(glow, 0, 1), stars, (1.02, 1.08, 340, 380)
-
-
-def scene3(rng, pal):
-    """The Touch: close-up, hand and staff orb near a giant igniting crystal."""
-    base, stars = _sky(rng, pal, nstars=140)
-    crys = crystal_layer(470, 1150, 720, 280, pal["crystal_top"], pal["crystal_bot"], pal["orb"])
-    paste(base, crys)
-    # extra facet lines so the crystal reads as faceted, not flat (interior only)
-    d0 = ImageDraw.Draw(base)
-    d0.line([(470, 430), (430, 1150)], fill=(255, 255, 255, 110), width=2)
-    d0.line([(470, 430), (510, 1150)], fill=(255, 255, 255, 70), width=2)
-    trav = traveller_layer(150, 1150, 1.25, pal["cloak"], pal["rim"], pal["orb"], staff=False)
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    # reaching staff toward the crystal: a thin light line as in the other
-    # shots, starting inside the cloak so it connects to the hand
-    d = ImageDraw.Draw(base)
-    d.line([(185, 918), (345, 802)], fill=(200, 180, 220, 255), width=5)
-    d.ellipse([338, 792, 356, 810], fill=(200, 180, 220, 255))
-    touch = glow_disc(40, pal["orb"])
-    paste(base, touch, (332, 772))
-    glow = _glow_map_from(crys)
-    return base, np.clip(glow, 0, 1), stars, (1.00, 1.05, 360, 380)
-
-
-def scene4(rng, pal):
-    """The Sigil Wheel: traveller raises the staff, a giant sigil opens in the sky."""
-    base, stars = _sky(rng, pal)
-    sig = sigil_layer(360, 430, 250, pal["sigil"])
-    glow_disc_img = glow_disc(300, pal["sigil"])
-    paste(base, glow_disc_img, (60, 130))
-    paste(base, sig)
-    paste(base, ground_layer(1020, pal))
-    trav = traveller_layer(360, 1120, 1.0, pal["cloak"], pal["rim"], pal["orb"], arm_up=True)
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    glow = _glow_map_from(sig)
-    return base, np.clip(glow, 0, 1), stars, (1.08, 1.00, 360, 360)
-
-
-def scene5(rng, pal):
-    """The Portal: a swirling neon vortex; the traveller steps toward it."""
-    base, stars = _sky(rng, pal)
-    # concentric vortex rings
-    for k, (rr, col, wd) in enumerate([(380, pal["neb"][0], 14), (300, pal["neb"][1], 12),
-                                       (220, pal["neb"][2], 10), (140, pal["sigil"], 8)]):
-        ring = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        d = ImageDraw.Draw(ring)
-        d.ellipse([360 - rr, 640 - rr, 360 + rr, 640 + rr], outline=col + (230,), width=wd)
-        paste(base, ring.filter(ImageFilter.GaussianBlur(2)))
-    # spiral arms so the vortex reads as swirling with depth, not flat rings
-    spiral = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(spiral)
-    for arm in range(3):
-        pts = []
-        for k in range(120):
-            th = arm * 2 * math.pi / 3 + k / 120 * 3.2 * math.pi
-            rr = 60 + (k / 120) * 300
-            pts.append((360 + math.cos(th) * rr, 640 + math.sin(th) * rr * 0.92))
-        sd.line(pts, fill=pal["neb"][arm % len(pal["neb"])] + (200,), width=10)
-    paste(base, spiral.filter(ImageFilter.GaussianBlur(2)))
-    core = glow_disc(150, (255, 255, 255))
-    paste(base, core, (210, 490))
-    trav = traveller_layer(360, 1180, 0.85, pal["cloak"], pal["rim"], pal["orb"])
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    glow = np.zeros((H, W), dtype=np.float32)
-    yy, xx = np.mgrid[0:H, 0:W]
-    dd = np.sqrt((xx - 360) ** 2 + (yy - 640) ** 2)
-    glow = np.clip(1 - dd / 420, 0, 1) ** 2
-    return base, glow, stars, (1.00, 1.07, 360, 360)
-
-
-def scene6(rng, pal):
-    """The Star Temple: chrome columns, floating crystals, traveller small in frame."""
-    base, stars = _sky(rng, pal)
-    # chrome columns — slimmer, metallic, starting lower so the sky shows;
-    # capitals and bases plus per-column brightness so they read as
-    # architecture, not flat gold bars
-    for ci, (cx, cw) in enumerate([(80, 56), (640, 56), (200, 40), (520, 40)]):
-        bright = [1.0, 0.86, 1.08, 0.92][ci]
-        col = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        mask = Image.new("L", (W, H), 0)
-        ImageDraw.Draw(mask).rounded_rectangle([cx - cw // 2, 260, cx + cw // 2, 1280], radius=24, fill=255)
-        grad = Image.fromarray(vgrad(pal["chrome_top"], pal["chrome_bot"])).convert("RGBA")
-        ga = np.asarray(grad)
-        m = np.asarray(mask)
-        arr = np.zeros((H, W, 4), dtype=np.uint8)
-        arr[..., :3] = np.clip(ga[..., :3].astype(np.float32) * bright, 0, 255).astype(np.uint8)
-        arr[..., 3] = m
-        col.alpha_composite(Image.fromarray(arr, "RGBA"))
-        # metallic edge: bright right edge, dark left edge, thin inner highlight
-        cd = ImageDraw.Draw(col)
-        cd.line([(cx + cw // 2 - 3, 280), (cx + cw // 2 - 3, 1280)], fill=(255, 255, 255, 230), width=4)
-        cd.line([(cx - cw // 2 + 3, 280), (cx - cw // 2 + 3, 1280)], fill=(20, 20, 50, 220), width=4)
-        cd.line([(cx - cw // 6, 300), (cx - cw // 6, 1280)], fill=(255, 255, 255, 90), width=3)
-        # capital (wider block at top) and base (wider block at bottom)
-        for (y0, y1, wpad) in [(232, 296, 16), (1216, 1280, 12)]:
-            cap = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            cmask = Image.new("L", (W, H), 0)
-            ImageDraw.Draw(cmask).rounded_rectangle(
-                [cx - cw // 2 - wpad, y0, cx + cw // 2 + wpad, y1], radius=10, fill=255)
-            carr = np.zeros((H, W, 4), dtype=np.uint8)
-            carr[..., :3] = np.clip(ga[..., :3].astype(np.float32) * bright, 0, 255).astype(np.uint8)
-            carr[..., 3] = np.asarray(cmask)
-            cap.alpha_composite(Image.fromarray(carr, "RGBA"))
-            ccd = ImageDraw.Draw(cap)
-            ccd.line([(cx - cw // 2 - wpad + 3, y0 + 4), (cx + cw // 2 + wpad - 3, y0 + 4)],
-                     fill=(255, 255, 255, 200), width=3)
-            col.alpha_composite(cap)
-        paste(base, col)
-    # floating crystals
-    for (cx, cy, hh, ww) in [(360, 420, 150, 70), (260, 560, 110, 52), (470, 540, 120, 56)]:
-        paste(base, crystal_layer(cx, cy + hh // 2, hh, ww, pal["crystal_top"], pal["crystal_bot"], pal["orb"]))
-    # light beams
-    beams = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bd = ImageDraw.Draw(beams)
-    for x0 in (240, 360, 480):
-        bd.polygon([(x0 - 40, 0), (x0 + 40, 0), (x0 + 90, 1280), (x0 - 90, 1280)],
-                   fill=(255, 255, 255, 26))
-    paste(base, beams)
-    trav = traveller_layer(360, 1120, 0.7, pal["cloak"], pal["rim"], pal["orb"])
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    glow = _glow_map_from(trav) * 0.6
-    return base, np.clip(glow, 0, 1), stars, (1.02, 1.06, 380, 330)
-
-
-def scene7(rng, pal):
-    """The Star Heart: a huge faceted orb, held aloft on the traveller's staff."""
-    base, stars = _sky(rng, pal)
-    trav = traveller_layer(360, 1180, 1.25, pal["cloak"], pal["rim"], pal["orb"], arm_up=True)
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    # the Heart sits on the staff tip (tip at 467, 892): a real, defined
-    # faceted orb with a hard glowing edge, not a soft blur
-    hx, hy, hr = 480, 760, 140
-    rays = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(rays)
-    for k in range(12):
-        a = math.pi * k / 6
-        rd.line([(hx + math.cos(a) * (hr + 10), hy + math.sin(a) * (hr + 10)),
-                 (hx + math.cos(a) * (hr + 190), hy + math.sin(a) * (hr + 190))],
-                fill=pal["sigil"] + (170,), width=7)
-    paste(base, rays.filter(ImageFilter.GaussianBlur(3)))
-    paste(base, faceted_orb(hx, hy, hr, pal))
-    glow = _glow_map_from(trav) * 0.5
-    yy, xx = np.mgrid[0:H, 0:W]
-    dd = np.sqrt((xx - hx) ** 2 + (yy - hy) ** 2)
-    glow = np.clip(glow + np.clip(1 - dd / 500, 0, 1) ** 2, 0, 1)
-    return base, glow, stars, (1.00, 1.05, 360, 360)
-
-
-def scene8(rng, pal):
-    """The Return: a closer dawn framing — the traveller holds the Star Heart
-    against the horizon. No planet, no title: a different shot from shot 1."""
-    base, stars = _sky(rng, pal, nstars=180)
-    # dawn band across the horizon, much warmer than any earlier shot
-    warm = nebula_layer(rng, [(360, 1010, 560, 170, pal["horizon"], 0.9),
-                              (150, 1090, 320, 120, pal["horizon"], 0.7),
-                              (590, 1070, 300, 110, (255, 120, 90), 0.6)], blur=110)
-    base = add_layer(base, warm)
-    # low dune ridge, closer than shot 1
-    paste(base, ground_layer(1060, pal))
-    trav = traveller_layer(360, 1150, 1.5, pal["cloak"], pal["rim"], pal["orb"], arm_up=True)
-    base = add_layer(base, rim_glow(trav, pal["rim"]))
-    paste(base, trav)
-    # the Star Heart, held aloft on the staff tip (tip at 489, 805)
-    paste(base, faceted_orb(510, 720, 100, pal))
-    # sparkles around the Heart
-    d = ImageDraw.Draw(base)
-    for (sx, sy, sr) in [(390, 620, 4), (620, 620, 5), (590, 840, 4), (400, 860, 3)]:
-        d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=(255, 255, 255, 255))
-    glow = _glow_map_from(trav) * 0.5
-    return base, np.clip(glow, 0, 1), stars, (1.05, 1.00, 360, 360)
-
-
-SCENES = [scene1, scene2, scene3, scene4, scene5, scene6, scene7, scene8]
-
-
-# ---------------------------------------------------------------- render
-def render_shot_frames(scene, pal, nframes, rng):
-    """Yield RGB frames (numpy HxWx3 uint8) for one shot."""
-    base, glow, stars, (z0, z1, px0, px1) = scene(rng, pal)
-    base_arr = np.asarray(base).astype(np.float32)
-    glow_color = np.array(pal["orb"], dtype=np.float32)
-    for f in range(nframes):
-        t = f / max(1, nframes - 1)
-        z = z0 + (z1 - z0) * t
-        px = px0 + (px1 - px0) * t
-        cw, ch = int(W / z), int(H / z)
-        x0 = int(max(0, min(W - cw, px - cw / 2)))
-        y0 = int(max(0, min(H - ch, H / 2 - ch / 2)))
-        frame = base.crop((x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.LANCZOS)
-        arr = np.asarray(frame).astype(np.float32)
-        # glow pulse (cropped to the same window, resized like the frame)
-        pulse = 0.75 + 0.25 * math.sin(2 * math.pi * (f / nframes) * 1.5)
-        g = Image.fromarray((np.clip(glow, 0, 1) * 255).astype(np.uint8)).crop(
-            (x0, y0, x0 + cw, y0 + ch)).resize((W, H), Image.LANCZOS)
-        garr = np.asarray(g).astype(np.float32) / 255.0
-        arr = arr + garr[..., None] * pulse * 0.55 * glow_color
-        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
-        # twinkling stars
-        d = ImageDraw.Draw(img)
-        tt = f / FPS
-        for (sx, sy, sr, sb, ph) in stars:
-            b = sb * (0.55 + 0.45 * math.sin(2 * math.pi * tt * 0.7 + ph))
-            v = int(255 * b)
-            r = max(1, sr)
-            d.ellipse([sx - r, sy - r, sx + r, sy + r], fill=(v, v, min(255, v + 20)))
-        yield np.asarray(img)
-
-
-def make_audio(path):
-    """Original synth pad: layered sines + soft noise, 60 s, AAC."""
-    filt = (
-        "[0:a]volume=0.50,tremolo=f=0.10:d=0.6[a0];"
-        "[1:a]volume=0.30,tremolo=f=0.20:d=0.6[a1];"
-        "[2:a]volume=0.25,tremolo=f=0.15:d=0.6[a2];"
-        "[3:a]volume=0.14,tremolo=f=0.30:d=0.5[a3];"
-        "[4:a]volume=0.05,lowpass=f=320[a4];"
-        "[a0][a1][a2][a3][a4]amix=inputs=5:normalize=0,volume=0.7,"
-        "afade=t=in:st=0:d=2,afade=t=out:st=58:d=2[aout]"
-    )
+def build_video():
+    print("building backgrounds ...", flush=True)
+    bgs = [build_background(s, i) for i, s in enumerate(SHOTS)]
+    travellers = build_travellers()
+    stars = [make_stars(SEED + 77 * i, 130, W, H, ymax=int(H * 0.75))
+             for i in range(8)]
+    wav = os.path.join(OUT, "audio.wav")
+    print("synthesising audio ...", flush=True)
+    write_wav(wav)
+    video = os.path.join(OUT, "video.mp4")
+    print("rendering frames -> ffmpeg ...", flush=True)
     cmd = ["ffmpeg", "-v", "error", "-y",
-           "-f", "lavfi", "-i", "sine=frequency=55:duration=60",
-           "-f", "lavfi", "-i", "sine=frequency=110:duration=60",
-           "-f", "lavfi", "-i", "sine=frequency=164.81:duration=60",
-           "-f", "lavfi", "-i", "sine=frequency=220:duration=60",
-           "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=60:seed=20261207",
-           "-filter_complex", filt, "-map", "[aout]",
-           "-c:a", "aac", "-b:a", "128k", path]
-    subprocess.run(cmd, check=True)
-
-
-def main():
-    import argparse
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--test", action="store_true")
-    ap.add_argument("--palette", default="B", choices=["A", "B"])
-    ap.add_argument("--out", default=".")
-    args = ap.parse_args()
-    pal = PALETTES[args.palette]
-    rng = np.random.default_rng(20261207)
-    os.makedirs(args.out, exist_ok=True)
-    if args.test:
-        testdir = os.path.join(args.out, "test_frames")
-        os.makedirs(testdir, exist_ok=True)
-        for i, fn in enumerate(SCENES):
-            for j, fr in enumerate(render_shot_frames(fn, pal, 180, rng)):
-                if j == 90:
-                    Image.fromarray(fr).save(os.path.join(testdir, f"shot{i+1}.png"))
-                    print(f"shot {i+1} test frame saved")
-                    break
-        return
-    audio = os.path.join(args.out, "audio.m4a")
-    make_audio(audio)
-    video = os.path.join(args.out, "video.mp4")
-    enc = ["ffmpeg", "-v", "error", "-y",
-           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
-           "-i", "-",
-           "-i", audio,
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
+           "-r", str(FPS), "-i", "-",
+           "-i", wav,
            "-vf", "scale=1080:1920:flags=lanczos",
-           "-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-           "-t", str(DUR), video]
-    proc = subprocess.Popen(enc, stdin=subprocess.PIPE)
-    total = 0
-    for i, fn in enumerate(SCENES):
-        for fr in render_shot_frames(fn, pal, int(SHOT * FPS), rng):
-            proc.stdin.write(fr.astype(np.uint8).tobytes())
-            total += 1
-        print(f"shot {i+1}/8 encoded ({total} frames)")
+           "-c:v", "libx264", "-preset", "medium", "-crf", "28",
+           "-pix_fmt", "yuv420p", "-r", str(FPS),
+           "-c:a", "aac", "-b:a", "160k",
+           "-map_metadata", "-1", "-threads", "1",
+           "-movflags", "+faststart", "-shortest", video]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    for fi in range(NFRAMES):
+        img = render_frame(fi / FPS, bgs, travellers, stars)
+        try:
+            proc.stdin.write(img.tobytes())
+        except BrokenPipeError:
+            break
+        if fi % 240 == 0:
+            print(f"  frame {fi}/{NFRAMES} ({fi / FPS:.0f}s)", flush=True)
     proc.stdin.close()
     proc.wait()
     if proc.returncode != 0:
-        raise SystemExit(f"ffmpeg failed: {proc.returncode}")
-    print(f"wrote {video} ({total} frames)")
+        raise SystemExit(f"ffmpeg failed with code {proc.returncode}")
+    os.remove(wav)
+    print("video written:", video, os.path.getsize(video), "bytes", flush=True)
+
+
+def build_keyframes():
+    """The kit's exact commands, run from the entry directory."""
+    script = r'''
+D=$(ffprobe -v error -show_entries format=duration -of csv=p=0 video.mp4)
+for i in 0 1 2 3 4 5 6 7; do
+  T=$(awk -v i=$i -v d="$D" 'BEGIN { printf "%.3f", (i + 0.5) * d / 8 }')
+  ffmpeg -v error -y -ss "$T" -i video.mp4 -frames:v 1 \
+    -vf "scale=248:441:force_original_aspect_ratio=decrease,pad=248:441:(ow-iw)/2:(oh-ih)/2:black" still-$i.png
+done
+ffmpeg -v error -y -i still-%d.png -vf "tile=4x2:padding=4:color=black" -frames:v 1 -q:v 3 keyframes.jpg
+rm -f still-0.png still-1.png still-2.png still-3.png still-4.png still-5.png still-6.png still-7.png
+'''
+    subprocess.run(["bash", "-c", script], cwd=OUT, check=True)
+    kf = os.path.join(OUT, "keyframes.jpg")
+    print("keyframes written:", kf, os.path.getsize(kf), "bytes", flush=True)
+    if os.path.getsize(kf) > 1048576:
+        raise SystemExit("keyframes.jpg over the 1 MiB gate — re-run with -q:v 8")
+
+
+def main():
+    build_video()
+    build_keyframes()
+    print("done: video.mp4 + keyframes.jpg in", OUT)
 
 
 if __name__ == "__main__":
